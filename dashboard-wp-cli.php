@@ -165,11 +165,12 @@ class DashboardWPCLI {
 			wp_send_json_error( 'コマンドが空です。' );
 		}
 
-		$dangerous_commands = array( 'rm', 'del', 'format', 'sudo', 'chmod', 'chown', '>', '>>', '|', '&', ';' );
-		foreach ( $dangerous_commands as $dangerous ) {
-			if ( strpos( $command, $dangerous ) !== false ) {
-				wp_send_json_error( '危険なコマンドは実行できません。' );
-			}
+		// 先頭の "wp " は付けても付けなくても良い.
+		$command = trim( preg_replace( '/^wp\s+/i', '', $command ) );
+
+		$denied_reason = $this->get_denied_command_reason( $command );
+		if ( $denied_reason ) {
+			wp_send_json_error( $denied_reason );
 		}
 
 		// WordPress Playground など shell 実行不可の環境では、
@@ -300,19 +301,12 @@ class DashboardWPCLI {
 			$response_data['export_dir']          = $export_dir;
 			$response_data['export_dir_exists']   = file_exists( $export_dir );
 			$response_data['export_dir_writable'] = is_writable( $export_dir ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_is_writable
-			$response_data['upload_dir_info']     = $upload_dir;
 
 			// 作成されたファイルがあるかチェック.
 			if ( file_exists( $export_dir ) ) {
 				$files                         = scandir( $export_dir );
 				$response_data['export_files'] = array_diff( $files, array( '.', '..' ) );
 			}
-
-			// データベース接続情報の確認.
-			$response_data['db_host']    = DB_HOST;
-			$response_data['db_name']    = DB_NAME;
-			$response_data['db_user']    = DB_USER;
-			$response_data['db_charset'] = DB_CHARSET;
 		}
 
 		wp_send_json_success( $response_data );
@@ -356,7 +350,6 @@ class DashboardWPCLI {
 			$download_url,
 			array(
 				'timeout'    => 120,
-				'sslverify'  => false, // ローカル環境での SSL 問題を回避.
 				'user-agent' => 'WordPress/' . get_bloginfo( 'version' ) . '; ' . get_bloginfo( 'url' ),
 				'headers'    => array(
 					'Accept' => 'application/octet-stream',
@@ -389,6 +382,16 @@ class DashboardWPCLI {
 
 		if ( strlen( $file_content ) < 500000 ) { // 500KB 未満は異常.
 			wp_send_json_error( 'ダウンロードしたファイルのサイズが小さすぎます (' . number_format( strlen( $file_content ) ) . ' bytes)。' );
+		}
+
+		// 公式に公開されている SHA-512 と照合し、改ざんされた phar を実行しないようにする.
+		$checksum_response = wp_remote_get( $download_url . '.sha512', array( 'timeout' => 30 ) );
+		if ( is_wp_error( $checksum_response ) || 200 !== wp_remote_retrieve_response_code( $checksum_response ) ) {
+			wp_send_json_error( 'WP-CLI のチェックサム（wp-cli.phar.sha512）を取得できなかったため、ダウンロードを中止しました。' );
+		}
+		$expected_hash = strtolower( substr( trim( wp_remote_retrieve_body( $checksum_response ) ), 0, 128 ) );
+		if ( ! preg_match( '/^[a-f0-9]{128}$/', $expected_hash ) || ! hash_equals( $expected_hash, hash( 'sha512', $file_content ) ) ) {
+			wp_send_json_error( 'ダウンロードした WP-CLI のチェックサムが一致しません。通信が改ざんされている可能性があるため保存しませんでした。' );
 		}
 
 		// ファイルを保存.
@@ -509,6 +512,63 @@ class DashboardWPCLI {
 	 */
 	private function is_playground_environment() {
 		return 'cli' === PHP_SAPI && ! $this->is_shell_exec_working();
+	}
+
+	/**
+	 * Return why a WP-CLI command must not run from the dashboard, or '' when it may.
+	 *
+	 * 引数は escapeshellarg で個別にエスケープされるためシェルインジェクションは起きないが、
+	 * WP-CLI 自体に PHP を実行するコマンド（eval 等）やグローバル引数（--exec / --require）があり、
+	 * 管理画面経由の任意コード実行やファイル改変制限（DISALLOW_FILE_MODS）の迂回につながるため拒否する.
+	 *
+	 * @param string $command Command without the leading "wp".
+	 * @return string Reason for refusal, or '' if allowed.
+	 */
+	private function get_denied_command_reason( $command ) {
+		// シェルのメタ文字は不要なので一律拒否する（多重防御）.
+		if ( preg_match( '/[;&|<>`$\\\\]/', $command ) ) {
+			return 'シェルのメタ文字（; & | < > ` $ \\）を含むコマンドは実行できません。';
+		}
+
+		$tokens = preg_split( '/\s+/', strtolower( trim( $command ) ) );
+		$top    = isset( $tokens[0] ) ? $tokens[0] : '';
+		$sub    = isset( $tokens[1] ) ? $tokens[1] : '';
+
+		// PHP コードを実行できるグローバル引数・リモート実行の引数.
+		foreach ( $tokens as $token ) {
+			if ( preg_match( '/^--(exec|require|ssh|http|path)(=|$)/', $token ) ) {
+				return '引数 ' . strtok( $token, '=' ) . ' はダッシュボードからは使用できません。';
+			}
+		}
+
+		/**
+		 * Filters the WP-CLI top-level commands that the dashboard refuses to run.
+		 *
+		 * @param string[] $denied Top-level command names.
+		 */
+		$denied_top = (array) apply_filters(
+			'dashboard_wpcli_denied_commands',
+			array( 'eval', 'eval-file', 'shell', 'package', 'cli', 'server' )
+		);
+		if ( in_array( $top, $denied_top, true ) ) {
+			return 'wp ' . $top . ' はダッシュボードからは実行できません（PHP コードの実行やサーバー環境の変更につながるため）。';
+		}
+
+		// サイトがファイル変更を禁止している場合は、プラグイン・テーマ・コア・設定ファイルの変更も拒否する.
+		if ( defined( 'DISALLOW_FILE_MODS' ) && DISALLOW_FILE_MODS ) {
+			$file_mods = array(
+				'plugin'   => array( 'install', 'update', 'delete', 'uninstall' ),
+				'theme'    => array( 'install', 'update', 'delete' ),
+				'core'     => array( 'download', 'update', 'install', 'multisite-install' ),
+				'language' => array( 'core', 'plugin', 'theme' ),
+				'config'   => array( 'set', 'delete', 'create', 'shuffle-salts', 'edit' ),
+			);
+			if ( isset( $file_mods[ $top ] ) && in_array( $sub, $file_mods[ $top ], true ) ) {
+				return 'このサイトでは DISALLOW_FILE_MODS が有効なため、wp ' . $top . ' ' . $sub . ' は実行できません。';
+			}
+		}
+
+		return '';
 	}
 
 	/**
@@ -713,8 +773,9 @@ class DashboardWPCLI {
 		}
 
 		// ファイル名を生成（タイムスタンプ付き）.
+		// URL を推測されないよう、タイムスタンプに加えてランダム文字列を付ける.
 		$timestamp   = gmdate( 'Y-m-d_H-i-s' );
-		$filename    = 'database_export_' . $timestamp . '.sql';
+		$filename    = 'database_export_' . $timestamp . '_' . wp_generate_password( 32, false ) . '.sql';
 		$export_path = $export_dir . '/' . $filename;
 
 		// パスの正規化（ダブルスラッシュなどを修正）.
@@ -757,25 +818,10 @@ class DashboardWPCLI {
 			// ディレクトリの権限を設定.
 			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_chmod
 			chmod( $export_dir, 0755 );
-
-			// .htaccess ファイルを作成して Web アクセスを拒否.
-			$htaccess_content = "Order deny,allow\nDeny from all\n";
-			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents
-			$htaccess_result = file_put_contents( $export_dir . '/.htaccess', $htaccess_content );
-			if ( false === $htaccess_result ) {
-				// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
-				error_log( 'WP-CLI Plugin: Failed to create .htaccess file in: ' . $export_dir );
-			}
-
-			// index.php ファイルを作成.
-			$index_content = "<?php\n// Silence is golden.\n";
-			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents
-			$index_result = file_put_contents( $export_dir . '/index.php', $index_content );
-			if ( false === $index_result ) {
-				// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
-				error_log( 'WP-CLI Plugin: Failed to create index.php file in: ' . $export_dir );
-			}
 		}
+
+		// 既存ディレクトリも含め、毎回保護ファイルを最新の内容にする.
+		$this->protect_export_directory( $export_dir );
 
 		// ディレクトリが書き込み可能かチェック.
 		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_is_writable
@@ -791,6 +837,32 @@ class DashboardWPCLI {
 		}
 
 		return $export_dir;
+	}
+
+	/**
+	 * Write deny rules and an empty index.php into the export directory.
+	 *
+	 * Apache 2.4 (mod_authz_core) と 2.2 の両方で全アクセスを拒否する.
+	 * nginx 等 .htaccess を解釈しない環境では、推測できないファイル名と画面離脱時の削除で守る.
+	 *
+	 * @param string $export_dir Directory path.
+	 * @return void
+	 */
+	private function protect_export_directory( $export_dir ) {
+		$htaccess_content  = "Options -Indexes\n";
+		$htaccess_content .= "<IfModule mod_authz_core.c>\n\tRequire all denied\n</IfModule>\n";
+		$htaccess_content .= "<IfModule !mod_authz_core.c>\n\tOrder deny,allow\n\tDeny from all\n</IfModule>\n";
+
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents
+		if ( false === file_put_contents( $export_dir . '/.htaccess', $htaccess_content ) ) {
+			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
+			error_log( 'WP-CLI Plugin: Failed to create .htaccess file in: ' . $export_dir );
+		}
+
+		if ( ! file_exists( $export_dir . '/index.php' ) ) {
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents
+			file_put_contents( $export_dir . '/index.php', "<?php\n// Silence is golden.\n" );
+		}
 	}
 
 	/**

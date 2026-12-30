@@ -922,6 +922,11 @@ class DashboardWPCLI {
 	 * On admin page change, clean up the exports directory.
 	 */
 	public function cleanup_on_page_change() {
+		// エクスポートディレクトリは管理者間で共有のため、権限のないユーザーの画面遷移では操作しない.
+		if ( ! current_user_can( $this->get_required_capability() ) ) {
+			return;
+		}
+
 		// 現在のページがプラグインページでない場合、exports フォルダを削除.
 		$current_page = isset( $_GET['page'] ) ? sanitize_text_field( wp_unslash( $_GET['page'] ) ) : ''; // phpcs:ignore WordPress.Security.NonceVerification.Recommended
 

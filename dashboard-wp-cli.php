@@ -36,13 +36,25 @@ class DashboardWPCLI {
 	}
 
 	/**
+	 * Return the capability required to use the dashboard.
+	 *
+	 * WP-CLI はネットワーク全体（全サイト・全ユーザー・特権管理者・プラグイン）を操作できるため、
+	 * マルチサイトではサイト管理者（manage_options）ではなく特権管理者のみに限定する.
+	 *
+	 * @return string
+	 */
+	private function get_required_capability() {
+		return is_multisite() ? 'manage_network_options' : 'manage_options';
+	}
+
+	/**
 	 * Register the admin menu page.
 	 */
 	public function add_admin_menu() {
 		add_management_page(
 			'WP-CLI Dashboard',
 			'WP-CLI',
-			'manage_options',
+			$this->get_required_capability(),
 			'dashboard-wpcli',
 			array( $this, 'admin_page' )
 		);
@@ -148,7 +160,7 @@ class DashboardWPCLI {
 	 */
 	public function execute_wpcli_command() {
 		// 基本的なセキュリティチェック.
-		if ( ! current_user_can( 'manage_options' ) ) {
+		if ( ! current_user_can( $this->get_required_capability() ) ) {
 			wp_send_json_error( '権限がありません。' );
 			return;
 		}
@@ -317,7 +329,7 @@ class DashboardWPCLI {
 	 */
 	public function download_wpcli_phar() {
 		// 基本的なセキュリティチェック.
-		if ( ! current_user_can( 'manage_options' ) ) {
+		if ( ! current_user_can( $this->get_required_capability() ) ) {
 			wp_send_json_error( '権限がありません。' );
 			return;
 		}
@@ -870,7 +882,7 @@ class DashboardWPCLI {
 	 */
 	public function cleanup_exports_directory() {
 		// セキュリティチェック.
-		if ( ! current_user_can( 'manage_options' ) ) {
+		if ( ! current_user_can( $this->get_required_capability() ) ) {
 			wp_send_json_error( '権限がありません。' );
 			return;
 		}

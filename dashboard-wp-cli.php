@@ -558,6 +558,16 @@ class DashboardWPCLI {
 		 *
 		 * @param string[] $denied Top-level command names.
 		 */
+		// 任意のパスにファイルを書き出す引数を拒否する.
+		// 例: wp search-replace --export=wp-content/x.php は DB の内容（投稿本文の PHP コード等）を
+		// そのまま .php として書き出せるため、eval 拒否や DISALLOW_FILE_MODS の迂回につながる.
+		// --export（値なし）は STDOUT への出力なので許可する.
+		foreach ( $tokens as $token ) {
+			if ( preg_match( '/^--(export=|log=|dir(=|$)|filename_format(=|$)|result-file(=|$)|tee(=|$))/', $token ) ) {
+				return '引数 ' . strtok( $token, '=' ) . ' （任意パスへのファイル書き出し）はダッシュボードからは使用できません。';
+			}
+		}
+
 		$denied_top = (array) apply_filters(
 			'dashboard_wpcli_denied_commands',
 			array( 'eval', 'eval-file', 'shell', 'package', 'cli', 'server' )
@@ -575,6 +585,10 @@ class DashboardWPCLI {
 				'language' => array( 'core', 'plugin', 'theme' ),
 				'config'   => array( 'set', 'delete', 'create', 'shuffle-salts', 'edit' ),
 			);
+			// サブコマンドを問わずファイルを生成するコマンド.
+			if ( in_array( $top, array( 'scaffold', 'i18n', 'dist-archive' ), true ) ) {
+				return 'このサイトでは DISALLOW_FILE_MODS が有効なため、wp ' . $top . ' は実行できません。';
+			}
 			if ( isset( $file_mods[ $top ] ) && in_array( $sub, $file_mods[ $top ], true ) ) {
 				return 'このサイトでは DISALLOW_FILE_MODS が有効なため、wp ' . $top . ' ' . $sub . ' は実行できません。';
 			}

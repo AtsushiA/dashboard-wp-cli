@@ -1,0 +1,124 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  php-lint:
+    name: "PHP syntax (PHP ${{ matrix.php }})"
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Requires PHP: 7.4 〜 8.5
+        php: [ '7.4', '8.0', '8.1', '8.2', '8.3', '8.4', '8.5' ]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          coverage: none
+      - name: PHP syntax
+        run: find . -name '*.php' -not -path './vendor/*' -not -path './node_modules/*' -print0 | xargs -0 -n1 php -l > /dev/null
+
+  build-zip:
+    name: Build zip
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          check-latest: true
+      - name: Build plugin zip
+        run: npm run build:zip
+      - name: Show zip contents
+        run: unzip -l ../dashboard-wp-cli-*.zip
+
+  activate:
+    name: "Activate (WP ${{ matrix.wp }} / PHP ${{ matrix.php }})"
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # "Requires at least" がプラグインヘッダーにないため latest のみ。
+        wp: [ 'latest' ]
+        include:
+          - wp: 'latest'
+            php: '8.5'
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: wordpress
+        ports: [ '3306:3306' ]
+        options: --health-cmd="mysqladmin ping" --health-interval=10s --health-timeout=5s --health-retries=5
+    env:
+      WP_VERSION: ${{ matrix.wp }}
+    steps:
+      - name: Latest WordPress version
+        id: wp
+        if: matrix.wp == 'latest'
+        run: |
+          version=$(curl -fsSL https://api.wordpress.org/core/version-check/1.7/ | jq -r '.offers[0].current')
+          test -n "$version" && test "$version" != null
+          echo "Latest WordPress: $version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Resolve WordPress version
+        if: matrix.wp == 'latest'
+        run: echo "WP_VERSION=${{ steps.wp.outputs.version }}" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v7
+        with:
+          path: plugin
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          tools: wp-cli
+          extensions: mysqli
+          coverage: none
+      - run: mkdir -p /tmp/wordpress
+      - name: Install WordPress
+        working-directory: /tmp/wordpress
+        run: |
+          wp core download --version="$WP_VERSION"
+          wp config create --dbname=wordpress --dbuser=root --dbpass=root --dbhost=127.0.0.1 --skip-check
+          wp config set WP_DEBUG true --raw
+          wp core install --url=localhost --title=CI --admin_user=admin --admin_password=admin --admin_email=admin@example.com --skip-email
+      - name: Activate plugin
+        working-directory: /tmp/wordpress
+        run: |
+          rsync -a --exclude=.git "$GITHUB_WORKSPACE/plugin/" wp-content/plugins/dashboard-wp-cli/
+          wp plugin activate dashboard-wp-cli
+          wp plugin is-active dashboard-wp-cli
+          wp eval 'echo "Loaded OK\n";'
+
+  plugin-check:
+    name: Plugin Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Latest WordPress version
+        id: wp
+        run: |
+          version=$(curl -fsSL https://api.wordpress.org/core/version-check/1.7/ | jq -r '.offers[0].current')
+          test -n "$version" && test "$version" != null
+          echo "Latest WordPress: $version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v7
+      - uses: wordpress/plugin-check-action@v1
+        with:
+          slug: 'dashboard-wp-cli'
+          wp-version: ${{ steps.wp.outputs.version }}
+          exclude-directories: 'vendor,tests,node_modules,.github'
+          # wpcli-runner.php は WordPress を読み込まずに直接実行する Playground 専用の
+          # 単独エンドポイント（ABSPATH チェックを置けない設計）なので Plugin Check の対象から外す。
+          exclude-files: 'wpcli-runner.php'
+          ignore-warnings: true
+          categories: |
+            general
+            performance
+            accessibility
+            security

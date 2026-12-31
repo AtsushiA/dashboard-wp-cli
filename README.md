@@ -209,6 +209,9 @@ GPL v2 or later
 
 ## 更新履歴
 
+### 1.2.4
+- GitHub Actions の CI を追加（PHP 構文チェック・zip 作成・有効化テスト・Plugin Check）
+
 ### 1.2.1
 - **Playground環境でのdbコマンド制限**: WordPress Playground（SQLite環境）を検出した場合、管理画面に`db`コマンドが使用できない旨の警告を表示
 - **dbコマンド実行時のエラー**: Playground環境で`db`コマンド（`db export`、`db optimize`など）を実行しようとした場合、処理を実行せず分かりやすいエラーメッセージを返すように変更

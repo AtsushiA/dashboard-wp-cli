@@ -36,13 +36,25 @@ class DashboardWPCLI {
 	}
 
 	/**
+	 * Return the capability required to use the dashboard.
+	 *
+	 * WP-CLI はネットワーク全体（全サイト・全ユーザー・特権管理者・プラグイン）を操作できるため、
+	 * マルチサイトではサイト管理者（manage_options）ではなく特権管理者のみに限定する.
+	 *
+	 * @return string
+	 */
+	private function get_required_capability() {
+		return is_multisite() ? 'manage_network_options' : 'manage_options';
+	}
+
+	/**
 	 * Register the admin menu page.
 	 */
 	public function add_admin_menu() {
 		add_management_page(
 			'WP-CLI Dashboard',
 			'WP-CLI',
-			'manage_options',
+			$this->get_required_capability(),
 			'dashboard-wpcli',
 			array( $this, 'admin_page' )
 		);
@@ -148,7 +160,7 @@ class DashboardWPCLI {
 	 */
 	public function execute_wpcli_command() {
 		// 基本的なセキュリティチェック.
-		if ( ! current_user_can( 'manage_options' ) ) {
+		if ( ! current_user_can( $this->get_required_capability() ) ) {
 			wp_send_json_error( '権限がありません。' );
 			return;
 		}
@@ -317,7 +329,7 @@ class DashboardWPCLI {
 	 */
 	public function download_wpcli_phar() {
 		// 基本的なセキュリティチェック.
-		if ( ! current_user_can( 'manage_options' ) ) {
+		if ( ! current_user_can( $this->get_required_capability() ) ) {
 			wp_send_json_error( '権限がありません。' );
 			return;
 		}
@@ -546,6 +558,16 @@ class DashboardWPCLI {
 		 *
 		 * @param string[] $denied Top-level command names.
 		 */
+		// 任意のパスにファイルを書き出す引数を拒否する.
+		// 例: wp search-replace --export=wp-content/x.php は DB の内容（投稿本文の PHP コード等）を
+		// そのまま .php として書き出せるため、eval 拒否や DISALLOW_FILE_MODS の迂回につながる.
+		// --export（値なし）は STDOUT への出力なので許可する.
+		foreach ( $tokens as $token ) {
+			if ( preg_match( '/^--(export=|log=|dir(=|$)|filename_format(=|$)|result-file(=|$)|tee(=|$))/', $token ) ) {
+				return '引数 ' . strtok( $token, '=' ) . ' （任意パスへのファイル書き出し）はダッシュボードからは使用できません。';
+			}
+		}
+
 		$denied_top = (array) apply_filters(
 			'dashboard_wpcli_denied_commands',
 			array( 'eval', 'eval-file', 'shell', 'package', 'cli', 'server' )
@@ -563,6 +585,10 @@ class DashboardWPCLI {
 				'language' => array( 'core', 'plugin', 'theme' ),
 				'config'   => array( 'set', 'delete', 'create', 'shuffle-salts', 'edit' ),
 			);
+			// サブコマンドを問わずファイルを生成するコマンド.
+			if ( in_array( $top, array( 'scaffold', 'i18n', 'dist-archive' ), true ) ) {
+				return 'このサイトでは DISALLOW_FILE_MODS が有効なため、wp ' . $top . ' は実行できません。';
+			}
 			if ( isset( $file_mods[ $top ] ) && in_array( $sub, $file_mods[ $top ], true ) ) {
 				return 'このサイトでは DISALLOW_FILE_MODS が有効なため、wp ' . $top . ' ' . $sub . ' は実行できません。';
 			}
@@ -870,7 +896,7 @@ class DashboardWPCLI {
 	 */
 	public function cleanup_exports_directory() {
 		// セキュリティチェック.
-		if ( ! current_user_can( 'manage_options' ) ) {
+		if ( ! current_user_can( $this->get_required_capability() ) ) {
 			wp_send_json_error( '権限がありません。' );
 			return;
 		}
@@ -896,6 +922,11 @@ class DashboardWPCLI {
 	 * On admin page change, clean up the exports directory.
 	 */
 	public function cleanup_on_page_change() {
+		// エクスポートディレクトリは管理者間で共有のため、権限のないユーザーの画面遷移では操作しない.
+		if ( ! current_user_can( $this->get_required_capability() ) ) {
+			return;
+		}
+
 		// 現在のページがプラグインページでない場合、exports フォルダを削除.
 		$current_page = isset( $_GET['page'] ) ? sanitize_text_field( wp_unslash( $_GET['page'] ) ) : ''; // phpcs:ignore WordPress.Security.NonceVerification.Recommended
 
